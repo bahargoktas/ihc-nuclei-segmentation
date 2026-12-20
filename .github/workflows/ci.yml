@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        python-version: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unit tests
+        run: python -m pytest -q
+      - name: Benchmark smoke test
+        run: python -m ihcseg benchmark --per-density 3 --tune-tiles 10 --out /tmp/ihc-smoke
+      - name: Validate generated metrics
+        run: python -c 'import json; d=json.load(open("/tmp/ihc-smoke/metrics.json"))["overall"]; assert d["hed_watershed"]["pq"]["mean"] > d["gray_otsu"]["pq"]["mean"]'
+      - name: Segment the real IHC sample
+        run: python -m ihcseg segment --demo --out /tmp/overlay.png --csv /tmp/nuclei.csv
