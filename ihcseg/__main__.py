@@ -3,6 +3,7 @@
     python -m ihcseg benchmark --per-density 30 --out results
     python -m ihcseg segment tissue.png --out overlay.png --csv nuclei.csv
     python -m ihcseg segment --demo --out overlay.png        # scikit-image's IHC sample
+    python -m ihcseg nuinsseg --data /path/to/NuInsSeg       # real-tissue validation
 """
 
 from __future__ import annotations
@@ -78,6 +79,27 @@ def cmd_segment(args) -> int:
     return 0
 
 
+def cmd_nuinsseg(args) -> int:
+    from . import plots, real
+
+    synthetic = json.loads(args.params.read_text())
+    syn_params = synthetic["tuned_params"]
+    df, summary = real.run(args.data, syn_params, args.out, jobs=args.jobs)
+    fig = args.out / "figures"
+    fig.mkdir(parents=True, exist_ok=True)
+    syn_pq = synthetic["overall"]["hed_watershed"]["pq"]["mean"]
+    plots.plot_real_overall(summary, syn_pq, fig / "real_overall.png")
+    plots.plot_real_by_organ(summary, fig / "real_by_organ.png")
+    plots.plot_real_examples(summary, df, real.list_images(args.data), fig / "real_examples.jpg")
+    print(f"{'method':<26}{'setting':<17}{'Dice':>7}{'F1':>7}{'PQ':>7}{'found/expert':>14}")
+    for setting, block in summary["overall"].items():
+        for m, s in block.items():
+            print(f"{s['label']:<26}{setting:<17}{s['dice']['mean']:>7.3f}{s['f1']['mean']:>7.3f}{s['pq']['mean']:>7.3f}"
+                  f"{s['count_ratio_pooled']:>14.2f}")
+    print(f"Saved real-data metrics and figures to {args.out}/")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ihcseg", description="Nucleus segmentation and DAB scoring in IHC images")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -95,6 +117,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--params", type=Path, default=Path("results/metrics.json"),
                    help="tuned parameters (falls back to built-in defaults)")
     s.set_defaults(func=cmd_segment)
+    r = sub.add_parser("nuinsseg", help="validate on real H&E tissue (NuInsSeg, downloaded separately)")
+    r.add_argument("--data", type=Path, required=True, help="extracted NuInsSeg folder (one sub-folder per organ)")
+    r.add_argument("--out", type=Path, default=Path("results/nuinsseg"))
+    r.add_argument("--params", type=Path, default=Path("results/metrics.json"),
+                   help="synthetic benchmark output with the synthetic-tuned parameters")
+    r.add_argument("--jobs", type=int, default=None)
+    r.set_defaults(func=cmd_nuinsseg)
     args = parser.parse_args(argv)
     return args.func(args)
 

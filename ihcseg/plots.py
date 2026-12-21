@@ -219,3 +219,75 @@ def plot_real(rgb: np.ndarray, params: dict, path: Path) -> dict:
     fig.savefig(path, facecolor="white")
     plt.close(fig)
     return stats
+
+
+# ----------------------------------------------------------------------------- real data (NuInsSeg)
+def plot_real_overall(real: dict, synthetic_pq: float, path: Path) -> None:
+    """Dumbbell: PQ with synthetic-tuned vs real-tuned parameters, per method, on unseen organs."""
+    ov = real["overall"]
+    order = sorted(METHOD_ORDER, key=lambda m: ov["real_tuned"][m]["pq"]["mean"])
+    fig, ax = plt.subplots(figsize=(8, 3.4))
+    for y, m in enumerate(order):
+        a = ov["synthetic_tuned"][m]["pq"]["mean"]
+        b = ov["real_tuned"][m]["pq"]["mean"]
+        lo, hi = ov["real_tuned"][m]["pq"]["ci95"]
+        ax.plot([a, b], [y, y], color=REF, linewidth=1.5, zorder=1)
+        ax.plot(a, y, "o", markersize=8, markerfacecolor="white", markeredgecolor=COLORS[m], markeredgewidth=1.8, zorder=2)
+        ax.plot([lo, hi], [y, y], color=COLORS[m], linewidth=2.5, solid_capstyle="round", zorder=2)
+        ax.plot(b, y, "o", markersize=9, color=COLORS[m], markeredgecolor="white", markeredgewidth=1.3, zorder=3)
+        ax.annotate(f"{a:.2f}", (a, y), xytext=(0, -15), textcoords="offset points", ha="center", fontsize=8.5,
+                    color=TEXT_2)
+        ax.annotate(f"{b:.2f}", (b, y), xytext=(0, 9), textcoords="offset points", ha="center", fontsize=8.5, color=TEXT)
+    ax.axvline(synthetic_pq, color=REF, linestyle="--", linewidth=1)
+    ax.annotate(f"best PQ on synthetic tiles ({synthetic_pq:.2f})", (synthetic_pq, -0.75), xytext=(-5, 0),
+                textcoords="offset points", ha="right", va="center", fontsize=8.5, color=TEXT_2)
+    ax.set_yticks(range(len(order)), [LABELS[m] for m in order], color=TEXT)
+    ax.set_ylim(-1.1, len(order) - 0.4)
+    ax.set_xlim(0, max(0.75, synthetic_pq + 0.05))
+    ax.grid(axis="y", visible=False)
+    ax.set_xlabel("Panoptic Quality on unseen organs\nhollow: tuned on synthetic tiles · filled: re-tuned on real tissue (95% CI)")
+    ax.set_title(f"Real H&E tissue: NuInsSeg, {real['n_test_images']} test images from {len(real['test_organs'])} organs")
+    _save(fig, path)
+
+
+def plot_real_by_organ(real: dict, path: Path) -> None:
+    org = real["by_organ"]
+    names = sorted(org, key=lambda o: org[o]["pq"])
+    fig, ax = plt.subplots(figsize=(7.5, 0.28 * len(names) + 1.4))
+    y = np.arange(len(names))
+    ax.barh(y, [org[o]["pq"] for o in names], height=0.62, color=COLORS["hed_watershed"])
+    mean = real["overall"]["real_tuned"]["hed_watershed"]["pq"]["mean"]
+    ax.axvline(mean, color=REF, linestyle="--", linewidth=1)
+    ax.annotate(f"mean {mean:.2f}", (mean, len(names) - 0.4), xytext=(4, 0), textcoords="offset points",
+                fontsize=8.5, color=TEXT_2, va="center")
+    ax.set_yticks(y, [f"{o} (n={org[o]['n_images']})" for o in names], color=TEXT, fontsize=8.5)
+    ax.set_xlim(0, 1)
+    ax.grid(axis="y", visible=False)
+    ax.set_xlabel("Panoptic Quality, HED + Otsu + watershed (re-tuned)")
+    ax.set_title("Per-organ quality on the test organs")
+    _save(fig, path)
+
+
+def plot_real_examples(real: dict, records: pd.DataFrame, data_items: list, path: Path) -> None:
+    """Best, median and worst test image for the re-tuned watershed."""
+    from .real import load, segmenters
+    d = records[(records.setting == "real_tuned") & (records.method == "hed_watershed") & (records.n_gt >= 15)]
+    d = d.sort_values("pq")
+    picks = [d.iloc[-1], d.iloc[len(d) // 2], d.iloc[0]]
+    lookup = {(it["organ"], it["name"]): it for it in data_items}
+    seg = segmenters(real["params"]["real_tuned"])["hed_watershed"]
+    fig, axes = plt.subplots(2, 3, figsize=(12, 8.2))
+    for col, (row, tag) in enumerate(zip(picks, ("best", "median", "worst"))):
+        rgb, gt, vague = load(lookup[(row.organ, row.image)])
+        pred = seg(rgb)
+        axes[0, col].imshow(_outline(rgb, gt, "#191919"))
+        axes[0, col].set_title(f"{tag}: {row.organ}\nexpert outlines ({int(row.n_gt)} nuclei)", fontsize=9.5,
+                               loc="left", fontweight="normal", color=TEXT)
+        axes[1, col].imshow(_outline(rgb, pred, COLORS["hed_watershed"]))
+        axes[1, col].set_title(f"pipeline: {int(row.n_pred)} found · F1 {row.f1:.2f} · PQ {row.pq:.2f}", fontsize=9.5,
+                               loc="left", fontweight="normal", color=TEXT)
+    for ax in axes.ravel():
+        _clean_axes(ax)
+    fig.tight_layout()
+    fig.savefig(path, facecolor="white", pil_kwargs={"quality": 88})  # photo content: JPEG keeps it small
+    plt.close(fig)
