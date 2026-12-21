@@ -1,6 +1,6 @@
 # IHC Nuclei Segmentation
 
-Classical nucleus segmentation and DAB positivity scoring for immunohistochemistry (IHC) images. The methods are **benchmarked on synthetic tiles with exact nucleus masks**, **stress-tested against crowding**, and then **validated on 665 expert-annotated real tissue images from 31 organs** (NuInsSeg), with tuning and testing on different organs.
+Classical nucleus segmentation and DAB positivity scoring for immunohistochemistry (IHC) images. The methods are **benchmarked on synthetic tiles with exact nucleus masks**, **stress-tested against crowding**, and then validated on two expert-annotated real datasets: **665 H&E images from 31 organs** (NuInsSeg, nucleus outlines) and **1,338 Ki-67 breast-cancer images** (BCData, positive and negative tumour cells).
 
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue) ![scikit-image](https://img.shields.io/badge/scikit--image-0.22%2B-orange) ![tests](https://img.shields.io/badge/tests-pytest-green)
 
@@ -15,7 +15,7 @@ So this project builds tiles where the truth is known exactly. It then asks four
 3. How does each method degrade as nuclei crowd together?
 4. Is the positivity index trustworthy?
 
-A fifth question checks the whole approach: **do the synthetic results carry over to real, expert-annotated tissue?** The answer is mostly no, and the [real-data section](#real-data-validation-nuinsseg) measures by how much and why.
+A fifth question checks the whole approach: **do the synthetic results carry over to real, expert-annotated tissue?** The answer is mostly no. The two real-data sections ([NuInsSeg](#real-data-validation-nuinsseg) for segmentation, [BCData](#real-data-validation-bcdata-ki-67) for the Ki-67 index) measure by how much and why, and what fixes it.
 
 ## Synthetic IHC tiles
 
@@ -193,13 +193,62 @@ The higher floor fixes the fat images and makes counts far more reliable. It cos
 
 **Caveat.** The floor value was chosen on the tuning organs only. The decision to tune it at all, however, came from seeing the first test run. The test numbers above are therefore slightly optimistic.
 
+## Real-data validation: BCData (Ki-67)
+
+NuInsSeg cannot test the positivity half of the pipeline. [BCData](https://sites.google.com/view/bcdataset) (Huang et al., MICCAI 2020) can: it has 1,338 Ki-67-stained breast-cancer images (640 × 640 px, 40×, 0.2239 µm/px), and experts marked every tumour cell as **positive or negative**. The dataset is for non-commercial research only and is not included in this repository.
+
+**Ki-67 is not the marker the synthetic tiles model.** In the synthetic tiles, DAB sits in a ring around a blue nucleus, as with membrane markers such as HER2. Ki-67 stains the nucleus itself, so a positive cell has a brown nucleus instead of a blue one. Two design choices are therefore compared:
+
+- **Detection channel:** hematoxylin only (*H*), or hematoxylin + DAB (*H+DAB*), so brown nuclei count as nuclei too.
+- **Positivity feature:** mean DAB in a 6 px *ring* around the nucleus (the synthetic design), or mean DAB *inside* the nucleus.
+
+### Protocol
+
+- **Tuning:** 200 randomly chosen training images (seeded). Per detector, the search covers scale, threshold mode and floor, and the watershed peak distance, and picks the highest detection F1. The positive/negative DAB threshold is then set to the highest balanced accuracy on the matched training cells.
+- **Test:** all 402 test images, with 65,432 expert-marked cells. The validation split is not used.
+- **Matching:** BCData has one point per cell, so each detected nucleus is reduced to its centroid. Centroids are matched one-to-one to expert points within 15 px (3.4 µm). That is under half the median distance between neighbouring expert points (32 px).
+- **Metrics:** detection F1, F1 per class (a detected cell counts only if its class is right too), classification accuracy on matched cells, and the per-image Ki-67 index error in percentage points (pp). The 95% CIs are bootstrapped over test images.
+
+### Results on the 402 test images
+
+![Detection F1 and Ki-67 index error](results/bcdata/figures/ki67_summary.png)
+
+| Pipeline | Detection F1 | Positive F1 | Negative F1 | Class accuracy | \|Index error\| (pp) | Index bias (pp) | r |
+|---|---|---|---|---|---|---|---|
+| As built (synthetic parameters, H + watershed, ring) | 0.207 (0.192–0.222) | 0.350 | 0.028 | 95.4% | 62.1 (60.1–64.2) | +62.1 | 0.23 |
+| Re-tuned, H, ring DAB | 0.625 (0.617–0.633) | 0.516 | 0.559 | 89.3% | **7.0** (6.4–7.6) | −0.9 | 0.91 |
+| Re-tuned, H, nuclear DAB | 0.625 (0.617–0.633) | 0.600 | **0.588** | **95.7%** | 8.2 (7.5–8.9) | −5.0 | 0.90 |
+| Re-tuned, H+DAB, ring DAB | **0.665** (0.656–0.674) | 0.673 | 0.502 | 86.7% | 8.4 (7.6–9.2) | +1.4 | 0.88 |
+| **Re-tuned, H+DAB, nuclear DAB** | **0.665** (0.656–0.674) | **0.779** | 0.546 | **95.7%** | 8.2 (7.4–9.1) | +4.9 | 0.88 |
+
+The re-tuned rows use the adaptive threshold. It had the best detection F1 on the tuning images, both on the H channel (0.556) and on H+DAB (0.572). *r* is the Pearson correlation between the expert and pipeline index across images.
+
+![Expert vs pipeline Ki-67 index per image](results/bcdata/figures/ki67_index_scatter.png)
+
+**1. As built, the pipeline reports almost every image as ~100% positive.** It finds 17% of the cells, nearly all of them brown, and overstates the index by 62 pp. The cause is Otsu's threshold, not the methods. The darkest brown nuclei are almost black (mean RGB about 9, 10, 14), and colour deconvolution reads them as very high hematoxylin. Otsu separates this ~1% of pixels from everything else (70% of them lie within 15 px of a positive cell). Its cut lands at a median of 0.45 OD, while negative nuclei sit at 0.055 and background at 0.021 (smoothed hematoxylin channel, 40 training images). Every negative cell falls below the cut.
+
+**2. A fixed threshold fixes detection.** The tuning grid allows a fixed optical-density threshold in place of Otsu. All six hematoxylin-based detectors chose it. On the tuning images, H + adaptive reaches F1 0.21 with plain Otsu, 0.35 with Otsu at a quarter of its value, and 0.556 with the best fixed threshold. On the test images, detection F1 triples, from 0.21 to 0.63–0.67.
+
+**3. Nuclear DAB is the right feature for a nuclear marker.** Among matched cells, DAB inside the nucleus separates positive from negative cells with AUC 0.99, against 0.93 for the ring. Classification accuracy rises from 86.7% to 95.7%.
+
+![Ring vs nuclear DAB for expert-positive and expert-negative cells](results/bcdata/figures/ki67_dab_features.png)
+
+**4. Better classification barely moves the index error, because detection now dominates it.** With H+DAB and nuclear DAB, the pipeline reports 94% as many positive cells as the experts but only 78% as many negative ones, so the index is biased by +4.9 pp. With H alone the bias flips to −5.0 pp, because H misses brown nuclei and reports only 72% as many positive cells. The lowest error, 7.0 pp for H with ring DAB, comes from errors cancelling: its classification accuracy (89%) is well below the 96% of nuclear DAB. This is the same pattern as the positivity index on the synthetic tiles.
+
+**5. Pale negative nuclei are the main failure.** The examples below show a low-index (15th percentile), a median and a high-index (90th percentile) test image. In the low-index image the faint grey-blue negative nuclei are missed, and the index comes out at 59% instead of 13%. Precision is also capped: BCData marks only tumour cells, so detected stromal and immune nuclei count as false positives. A classical pipeline has no way to tell them apart.
+
+![Expert points and pipeline detections, orange = positive, blue = negative](results/bcdata/figures/ki67_examples.jpg)
+
+**Caveat.** The fixed-threshold option was added after a first BCData run, which used only Otsu-based thresholds, gave the failure described in point 1. The cause was then measured on training images, and every value was chosen on training images. Still, the decision to add the option came from a test result, so the test numbers are slightly optimistic.
+
 ## Limitations
 
 - **Synthetic tiles are simpler than tissue.** There are no real cell shapes, no section artefacts, no stain batch variation and no out-of-focus regions. On NuInsSeg, PQ falls from 0.654 to 0.267 even after re-tuning.
-- **The real-data check is H&E, not IHC.** It validates nucleus segmentation only. DAB positivity still has no real ground truth here; a Ki-67 dataset with positive/negative labels (e.g. BCData) would be the next step.
+- **Real-data checks cover one IHC marker.** NuInsSeg (H&E) tests segmentation only. BCData tests Ki-67, a nuclear marker. Membrane markers such as HER2, the case the ring feature was designed for, have no real-data check here.
+- **No tumour/non-tumour distinction.** A Ki-67 index should count tumour cells only. The pipeline counts every nucleus it finds, so stromal and immune cells dilute the index.
 - **One stain matrix.** The default H-DAB vectors are used for both generation and deconvolution. Real slides need stain vectors estimated per scanner and lab (e.g. the Macenko or Vahadane methods).
 - **Classical methods only.** Learned instance segmenters (StarDist, Cellpose, HoVer-Net) trained on annotated data such as MoNuSeg or PanNuke would be the natural next comparison. They need annotated training data or pretrained weights and are left as the next step.
-- **The positivity rule is a fixed 6 px ring** with one threshold. As shown above, it breaks down in crowded nests.
+- **The ring positivity rule** (a fixed 6 px ring, one threshold) breaks down in crowded nests and does not suit nuclear markers. For Ki-67, DAB inside the nucleus works much better (see BCData).
 - **Not a medical device.** This is an educational and research project only.
 
 ## How to run
@@ -213,12 +262,17 @@ python -m ihcseg benchmark                              # tune + 150 test tiles 
 python -m ihcseg segment my_tile.png --out overlay.png --csv nuclei.csv
 python -m ihcseg segment --demo --out overlay.png       # scikit-image's IHC sample
 python -m ihcseg nuinsseg --data path/to/NuInsSeg       # real-tissue validation, ~15 min on 2 cores
-pytest -q                                               # 14 tests
+python -m ihcseg ki67 --data path/to/BCData             # Ki-67 validation, ~25 min on 2 cores
+pytest -q                                               # 20 tests
 ```
 
 `segment` reads the tuned parameters from `results/metrics.json`, falling back to the same values built in, and writes a per-nucleus table: centroid, area, ring DAB density and positive flag. `benchmark` writes `metrics.json` and `records.csv` (one row per tile and method) and the figures. Everything is seeded.
 
-`nuinsseg` expects the Kaggle folder layout (one folder per organ with `tissue images/`, `label masks modify/` and `vague areas/mask binary/`). It writes `results/nuinsseg/metrics.json`, `records.csv` (one row per test image, setting and method), `tuning_sweep.csv` (mean PQ and F1 for every grid point) and the figures. The organ split is seeded. The tests run this command on a small fake dataset with the same layout, so CI does not need the real data.
+`nuinsseg` expects the Kaggle folder layout (one folder per organ with `tissue images/`, `label masks modify/` and `vague areas/mask binary/`). It writes `results/nuinsseg/metrics.json`, `records.csv` (one row per test image, setting and method), `tuning_sweep.csv` (mean PQ and F1 for every grid point) and the figures. The organ split is seeded.
+
+`ki67` expects BCData's layout (`images/{train,test}/N.png`, `annotations/{split}/{positive,negative}/N.h5`). It writes `results/bcdata/metrics.json` (tuned parameters and every detector × feature result), `records.csv` (one row per test image, setting, detector and feature), `tuning_sweep.csv` and `test_cells.csv.gz` (DAB features of matched test cells), plus the figures.
+
+The tests run both real-data commands on small fake datasets with the same layouts, so CI does not need the real data.
 
 ## Project structure
 
@@ -230,10 +284,11 @@ ihc-nuclei-segmentation/
 │   ├── metrics.py     # Dice, IoU matching, object F1, Panoptic Quality, PI, bootstrap CIs
 │   ├── benchmark.py   # tuning set, fresh test set, density stress test
 │   ├── real.py        # NuInsSeg loader, organ-level split, re-tuning and evaluation
+│   ├── ki67.py        # BCData loader, point matching, detection channels, Ki-67 index evaluation
 │   ├── plots.py       # README figures and real-image overlay
-│   └── __main__.py    # CLI: benchmark | segment | nuinsseg
+│   └── __main__.py    # CLI: benchmark | segment | nuinsseg | ki67
 ├── tests/             # unit tests; real-data tests use a generated fake dataset
-├── results/           # synthetic benchmark outputs; results/nuinsseg/ holds the real-data run
+├── results/           # synthetic benchmark; results/nuinsseg/ and results/bcdata/ hold the real-data runs
 └── requirements.txt
 ```
 

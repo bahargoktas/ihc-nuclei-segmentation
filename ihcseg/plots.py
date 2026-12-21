@@ -15,6 +15,7 @@ from skimage.measure import regionprops  # noqa: E402
 from skimage.segmentation import find_boundaries  # noqa: E402
 
 from .benchmark import DENSITIES, METHOD_ORDER, _methods  # noqa: E402
+from .ki67 import DETECTOR_LABELS  # noqa: E402
 from .metrics import object_metrics, positivity_index  # noqa: E402
 from .segment import LABELS, ring_dab, stain_channels  # noqa: E402
 from .synth import make_tile  # noqa: E402
@@ -290,4 +291,122 @@ def plot_real_examples(real: dict, records: pd.DataFrame, data_items: list, path
         _clean_axes(ax)
     fig.tight_layout()
     fig.savefig(path, facecolor="white", pil_kwargs={"quality": 88})  # photo content: JPEG keeps it small
+    plt.close(fig)
+
+
+# ----------------------------------------------------------------------------- Ki-67 (BCData)
+KI67_AS_BUILT = ("synthetic_tuned", "h_watershed", "ring")  # the synthetic benchmark's pipeline, unchanged
+KI67_ADAPTED = ("real_tuned", "hd_adaptive", "nuclear")     # best detector on the tuning images, nuclear DAB
+
+
+def _ki67_row(summary: dict, setting: str, det: str, feat: str) -> dict:
+    return next(r for r in summary["overall"]
+                if r["setting"] == setting and r["detector"] == det and r["feature"] == feat)
+
+
+def plot_ki67_summary(summary: dict, path: Path) -> None:
+    """Left: detection F1 per detector. Right: Ki-67 index error for the 2 x 2 design choices."""
+    fig, (a, b) = plt.subplots(1, 2, figsize=(11.5, 4.5), gridspec_kw={"width_ratios": [1.1, 1]})
+    dets = ["gray_otsu", "h_otsu", "h_adaptive", "h_watershed", "hd_otsu", "hd_adaptive", "hd_watershed"]
+    col = {"gray_otsu": COLORS["gray_otsu"], "otsu": COLORS["hed_otsu"], "adaptive": COLORS["hed_adaptive"],
+           "watershed": COLORS["hed_watershed"]}
+    for y, det in enumerate(dets[::-1]):
+        c = col[det] if det == "gray_otsu" else col[det.split("_")[1]]
+        re = _ki67_row(summary, "real_tuned", det, "nuclear")["f1"]
+        a.plot(re["ci95"], [y, y], color=c, linewidth=2.5, solid_capstyle="round")
+        a.plot(re["mean"], y, "o", markersize=9, color=c, markeredgecolor="white", markeredgewidth=1.3, zorder=3)
+        a.annotate(f"{re['mean']:.2f}", (re["mean"], y), xytext=(0, 8), textcoords="offset points", ha="center",
+                   fontsize=8.5, color=TEXT)
+        syn = [r for r in summary["overall"] if r["setting"] == "synthetic_tuned" and r["detector"] == det]
+        if syn:
+            s = syn[0]["f1"]["mean"]
+            a.plot([s, re["mean"]], [y, y], color=REF, linewidth=1.2, zorder=1)
+            a.plot(s, y, "o", markersize=8, markerfacecolor="white", markeredgecolor=c, markeredgewidth=1.8, zorder=2)
+            a.annotate(f"{s:.2f}", (s, y), xytext=(0, -15), textcoords="offset points", ha="center", fontsize=8.5,
+                       color=TEXT_2)
+    a.set_yticks(range(len(dets)), [DETECTOR_LABELS[d] for d in dets[::-1]], color=TEXT)
+    a.set_xlim(0, 1)
+    a.set_ylim(-0.8, len(dets) - 0.4)
+    a.grid(axis="y", visible=False)
+    a.set_xlabel("Cell detection F1\nhollow: synthetic-tuned · filled: re-tuned (95% CI)")
+    a.set_title("Finding the tumour cells")
+
+    combos = [("synthetic_tuned", "h_watershed", "ring", "As built (H + watershed, ring)"),
+              ("real_tuned", "h_adaptive", "ring", "Re-tuned: H, ring DAB"),
+              ("real_tuned", "h_adaptive", "nuclear", "Re-tuned: H, nuclear DAB"),
+              ("real_tuned", "hd_adaptive", "ring", "Re-tuned: H+DAB, ring DAB"),
+              ("real_tuned", "hd_adaptive", "nuclear", "Re-tuned: H+DAB, nuclear DAB")]
+    for y, (s, det, feat, name) in enumerate(combos[::-1]):
+        r = _ki67_row(summary, s, det, feat)["pi_abs_error"]
+        b.barh(y, r["mean"], height=0.62, color=COLORS["hed_adaptive"] if s == "real_tuned" else REF)
+        b.plot(r["ci95"], [y, y], color=TEXT_2, linewidth=1.2)
+        b.annotate(f"{r['mean']:.1f}", (r["ci95"][1], y), xytext=(5, 0), textcoords="offset points", va="center",
+                   fontsize=8.5, color=TEXT)
+    b.set_yticks(range(len(combos)), [c[3] for c in combos[::-1]], color=TEXT)
+    b.grid(axis="y", visible=False)
+    b.set_xlabel("Mean |index error| per image (percentage points)")
+    b.set_xlim(0, 75)
+    b.set_title("Ki-67 index error (adaptive threshold)")
+    _save(fig, path)
+
+
+def plot_ki67_scatter(records: pd.DataFrame, summary: dict, path: Path) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5.6), sharex=True, sharey=True)
+    for ax, (setting, det, feat), name in zip(axes, (KI67_AS_BUILT, KI67_ADAPTED),
+                                              ("As built for synthetic tiles\n(H + Otsu + watershed, ring DAB)",
+                                               "Re-tuned for Ki-67\n(H+DAB, fixed threshold, nuclear DAB)")):
+        d = records[(records.setting == setting) & (records.detector == det) & (records.feature == feat)]
+        r = _ki67_row(summary, setting, det, feat)
+        ax.plot([0, 100], [0, 100], color=REF, linestyle="--", linewidth=1)
+        ax.scatter(d.pi_gt, d.pi_pred, s=14, color=COLORS["hed_watershed"], alpha=0.55, edgecolors="none")
+        ax.set_title(f"{name}\nMAE {r['pi_abs_error']['mean']:.1f} pp · bias {r['pi_bias']['mean']:+.1f} pp · "
+                     f"r = {r['pi_pearson_r']:.2f}", fontsize=10)
+        ax.set_xlim(0, 100); ax.set_ylim(0, 101); ax.set_aspect("equal")
+        ax.set_xlabel("Expert Ki-67 index (%)")
+    axes[0].set_ylabel("Pipeline Ki-67 index (%)")
+    fig.tight_layout()
+    fig.savefig(path, facecolor="white", bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+def plot_ki67_features(cells: pd.DataFrame, summary: dict, path: Path, detector: str = "hd_adaptive") -> None:
+    d = cells[cells.detector == detector]
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
+    for ax, feat, name in zip(axes, ("ring", "nuclear"), ("DAB in a ring around the nucleus", "DAB inside the nucleus")):
+        hi = np.quantile(d[feat], 0.995)
+        bins = np.linspace(min(0, d[feat].min()), hi, 60)
+        ax.hist(d[feat][~d.positive], bins=bins, color=NEG, alpha=0.55, density=True, label="expert: negative")
+        ax.hist(d[feat][d.positive], bins=bins, color=POS, alpha=0.55, density=True, label="expert: positive")
+        ax.set_title(f"{name}  (AUC {summary['feature_auc'][detector][feat]:.2f})", fontsize=10.5)
+        ax.set_xlabel("Mean DAB optical density")
+        ax.set_yticks([])
+    axes[0].legend(loc="upper right", fontsize=9)
+    _save(fig, path)
+
+
+def plot_ki67_examples(records: pd.DataFrame, summary: dict, items: list, path: Path) -> None:
+    from .ki67 import centroids, cell_features, detect, load
+    _, det, feat = KI67_ADAPTED
+    p = summary["params"]["real_tuned"][det]
+    d = records[(records.setting == "real_tuned") & (records.detector == det) & (records.feature == feat)]
+    d = d.sort_values("pi_gt")
+    picks = [d.iloc[int(q * (len(d) - 1))] for q in (0.15, 0.5, 0.9)]
+    lookup = {it["name"]: it for it in items}
+    fig, axes = plt.subplots(2, 3, figsize=(12, 8.4))
+    for col, row in enumerate(picks):
+        rgb, pos, neg = load(lookup[str(row.image)])
+        small, lab = detect(rgb, det, p)
+        cents = centroids(lab, rgb.shape)
+        is_pos = cell_features(small, lab)[feat] > p["thresholds"][feat]
+        for ax, pts_pos, pts_neg, title in (
+                (axes[0, col], pos, neg, f"expert: {len(pos)} positive, {len(neg)} negative · index {row.pi_gt:.0f}%"),
+                (axes[1, col], cents[is_pos], cents[~is_pos],
+                 f"pipeline: {int(is_pos.sum())} positive, {int((~is_pos).sum())} negative · index {row.pi_pred:.0f}%")):
+            ax.imshow(rgb)
+            ax.scatter(pts_neg[:, 1], pts_neg[:, 0], s=22, facecolors="none", edgecolors=NEG, linewidths=1.4)
+            ax.scatter(pts_pos[:, 1], pts_pos[:, 0], s=22, facecolors="none", edgecolors=POS, linewidths=1.4)
+            ax.set_title(title, fontsize=9.5, loc="left", fontweight="normal", color=TEXT)
+            _clean_axes(ax)
+    fig.tight_layout()
+    fig.savefig(path, facecolor="white", pil_kwargs={"quality": 88})
     plt.close(fig)

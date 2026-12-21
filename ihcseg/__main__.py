@@ -3,7 +3,8 @@
     python -m ihcseg benchmark --per-density 30 --out results
     python -m ihcseg segment tissue.png --out overlay.png --csv nuclei.csv
     python -m ihcseg segment --demo --out overlay.png        # scikit-image's IHC sample
-    python -m ihcseg nuinsseg --data /path/to/NuInsSeg       # real-tissue validation
+    python -m ihcseg nuinsseg --data /path/to/NuInsSeg       # real-tissue validation (H&E)
+    python -m ihcseg ki67 --data /path/to/BCData             # real Ki-67 validation
 """
 
 from __future__ import annotations
@@ -100,6 +101,25 @@ def cmd_nuinsseg(args) -> int:
     return 0
 
 
+def cmd_ki67(args) -> int:
+    from . import ki67, plots
+
+    synthetic = json.loads(args.params.read_text())["tuned_params"]
+    df, cells, summary = ki67.run(args.data, synthetic, args.out, jobs=args.jobs, n_tune=args.tune_images)
+    fig = args.out / "figures"
+    fig.mkdir(parents=True, exist_ok=True)
+    plots.plot_ki67_summary(summary, fig / "ki67_summary.png")
+    plots.plot_ki67_scatter(df, summary, fig / "ki67_index_scatter.png")
+    plots.plot_ki67_features(cells, summary, fig / "ki67_dab_features.png")
+    plots.plot_ki67_examples(df, summary, ki67.list_images(args.data, "test"), fig / "ki67_examples.jpg")
+    print(f"{'setting':<17}{'detector':<20}{'feature':<9}{'F1':>6}{'F1+':>6}{'F1-':>6}{'|PI err|':>10}{'bias':>8}")
+    for r in summary["overall"]:
+        print(f"{r['setting']:<17}{r['label']:<20}{r['feature']:<9}{r['f1']['mean']:>6.3f}{r['f1_pos']['mean']:>6.3f}"
+              f"{r['f1_neg']['mean']:>6.3f}{r['pi_abs_error']['mean']:>9.1f}pp{r['pi_bias']['mean']:>+7.1f}")
+    print(f"Saved Ki-67 metrics and figures to {args.out}/")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ihcseg", description="Nucleus segmentation and DAB scoring in IHC images")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -124,6 +144,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="synthetic benchmark output with the synthetic-tuned parameters")
     r.add_argument("--jobs", type=int, default=None)
     r.set_defaults(func=cmd_nuinsseg)
+
+    k = sub.add_parser("ki67", help="validate Ki-67 scoring on BCData (downloaded separately)")
+    k.add_argument("--data", type=Path, required=True, help="extracted BCData folder (images/ and annotations/)")
+    k.add_argument("--out", type=Path, default=Path("results/bcdata"))
+    k.add_argument("--params", type=Path, default=Path("results/metrics.json"),
+                   help="synthetic benchmark output with the synthetic-tuned parameters")
+    k.add_argument("--tune-images", type=int, default=200, help="training images used for tuning")
+    k.add_argument("--jobs", type=int, default=None)
+    k.set_defaults(func=cmd_ki67)
     args = parser.parse_args(argv)
     return args.func(args)
 
